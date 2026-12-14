@@ -1,0 +1,23 @@
+[package]
+name = "diskwatch"
+version = "0.1.0"
+edition = "2021"
+description = "Ultra-lightweight 24/7 macOS disk-write monitor, alert daemon, and file attribution tool"
+license = "MIT"
+
+[[bin]]
+name = "diskwatch"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+libc = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
