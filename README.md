@@ -11,6 +11,22 @@
 
 ## 安装
 
+### 方式一：Homebrew（推荐）
+
+```bash
+brew install boolean93/tap/diskwatch
+diskwatch start
+```
+
+### 方式二：一键脚本（免编译）
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/boolean93/diskwatch/main/install.sh | sh
+diskwatch start
+```
+
+### 方式三：源码编译
+
 ```bash
 git clone https://github.com/boolean93/diskwatch.git
 cd diskwatch

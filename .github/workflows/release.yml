@@ -1,0 +1,119 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build Apple Silicon (arm64) & Intel (x86_64) binaries
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+
+      - name: Package release tarballs and checksums
+        id: pkg
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          mkdir -p dist
+
+          tar -czf "dist/diskwatch-${TAG}-aarch64-apple-darwin.tar.gz" \
+            -C target/aarch64-apple-darwin/release diskwatch
+          tar -czf "dist/diskwatch-${TAG}-x86_64-apple-darwin.tar.gz" \
+            -C target/x86_64-apple-darwin/release diskwatch
+
+          cp install.sh dist/install.sh
+
+          (cd dist && shasum -a 256 diskwatch-*.tar.gz > checksums.txt)
+          cat dist/checksums.txt
+
+          SHA_ARM=$(awk '/aarch64-apple-darwin\.tar\.gz$/ {print $1}' dist/checksums.txt)
+          SHA_X64=$(awk '/x86_64-apple-darwin\.tar\.gz$/ {print $1}' dist/checksums.txt)
+
+          cat > dist/diskwatch.rb <<EOF
+          class Diskwatch < Formula
+            desc "Ultra-lightweight 24/7 macOS disk-write monitor, alert daemon, and file attribution tool"
+            homepage "https://github.com/boolean93/diskwatch"
+            version "${VERSION}"
+            license "MIT"
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "https://github.com/boolean93/diskwatch/releases/download/${TAG}/diskwatch-${TAG}-aarch64-apple-darwin.tar.gz"
+                sha256 "${SHA_ARM}"
+              else
+                url "https://github.com/boolean93/diskwatch/releases/download/${TAG}/diskwatch-${TAG}-x86_64-apple-darwin.tar.gz"
+                sha256 "${SHA_X64}"
+              end
+            end
+
+            def install
+              bin.install "diskwatch"
+            end
+
+            def caveats
+              <<~EOS
+                Start 24/7 background monitoring (LaunchAgent):
+                  diskwatch start
+                View JSON threshold config:
+                  diskwatch config
+              EOS
+            end
+
+            test do
+              assert_match "diskwatch", shell_output("#{bin}/diskwatch --version")
+            end
+          end
+          EOF
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.pkg.outputs.tag }}"
+          gh release create "${TAG}" \
+            dist/diskwatch-${TAG}-aarch64-apple-darwin.tar.gz \
+            dist/diskwatch-${TAG}-x86_64-apple-darwin.tar.gz \
+            dist/checksums.txt \
+            dist/diskwatch.rb \
+            dist/install.sh \
+            --title "diskwatch ${TAG}" \
+            --generate-notes
+
+      - name: Auto-update boolean93/homebrew-tap (when HOMEBREW_TAP_TOKEN secret is set)
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "${TAP_TOKEN:-}" ]; then
+            echo "HOMEBREW_TAP_TOKEN secret is not set; skipping automatic homebrew-tap push."
+            echo "Formula artifact has been uploaded to the GitHub Release (diskwatch.rb)."
+            exit 0
+          fi
+          TAG="${{ steps.pkg.outputs.tag }}"
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/boolean93/homebrew-tap.git" tap-repo
+          mkdir -p tap-repo/Formula
+          cp dist/diskwatch.rb tap-repo/Formula/diskwatch.rb
+          cd tap-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Formula/diskwatch.rb
+          git diff --cached --quiet || (git commit -m "diskwatch ${TAG}" && git push)
