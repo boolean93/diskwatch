@@ -1,6 +1,6 @@
 [package]
 name = "diskwatch"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Ultra-lightweight 24/7 macOS disk-write monitor, alert daemon, and file attribution tool"
 license = "MIT"
