@@ -99,12 +99,15 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// 实时刷盘速率看板
+    /// 实时刷盘速率看板 (叠加后台 1h / 24h 历史数据)
     Watch {
         #[arg(short, long, default_value_t = 3)]
         interval: u64,
         #[arg(short, long, default_value_t = 15)]
         limit: usize,
+        /// 仅刷新指定次数后退出 (0 表示持续监控)
+        #[arg(short = 'n', long, default_value_t = 0)]
+        count: u64,
     },
     /// 免 root 定位指定进程正在写哪些文件 & 诊断写盘病症
     Inspect {
@@ -278,21 +281,131 @@ fn cmd_top(sort: SortBy, limit: usize, by_group: bool, as_json: bool) -> i32 {
     0
 }
 
-fn cmd_watch(interval: u64, limit: usize) -> i32 {
+struct WatchHistoryOverlay {
+    has_daemon_state: bool,
+    state_mtime: (i64, i64),
+    daemon_uptime: f64,
+    hw_24h: u64,
+    base_tot_1h: u64,
+    base_tot_24h: u64,
+    /// group -> (hist_1h_phys, hist_24h_phys, active_pids)
+    base_groups: HashMap<String, (u64, u64, Vec<i32>)>,
+    /// deltas accumulated locally since `base_groups` was loaded
+    session_delta_group: HashMap<String, u64>,
+    session_delta_tot: u64,
+}
+
+impl WatchHistoryOverlay {
+    fn load(flush_first: bool) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        if flush_first {
+            let _ = request_daemon_flush(800);
+        }
+        let path = state_path();
+        let mtime = fs::metadata(&path)
+            .map(|m| (m.mtime(), m.mtime_nsec()))
+            .unwrap_or((0, 0));
+
+        let mut overlay = Self {
+            has_daemon_state: false,
+            state_mtime: mtime,
+            daemon_uptime: 0.0,
+            hw_24h: 0,
+            base_tot_1h: 0,
+            base_tot_24h: 0,
+            base_groups: HashMap::new(),
+            session_delta_group: HashMap::new(),
+            session_delta_tot: 0,
+        };
+
+        if let Ok(text) = fs::read_to_string(&path) {
+            if let Ok(state) = serde_json::from_str::<DaemonState>(&text) {
+                overlay.has_daemon_state = true;
+                overlay.daemon_uptime = state.uptime_sec;
+                overlay.hw_24h = state.hardware.written_24h;
+                for (grp, info) in state.groups {
+                    let h1 = info.w1h[0];
+                    let h24 = info.w24h[0];
+                    overlay.base_tot_1h = overlay.base_tot_1h.saturating_add(h1);
+                    overlay.base_tot_24h = overlay.base_tot_24h.saturating_add(h24);
+                    overlay.base_groups.insert(grp, (h1, h24, info.active_pids));
+                }
+            }
+        }
+        overlay
+    }
+
+    /// Reload cleanly only if the daemon naturally flushed a newer state.json (zero extra disk IO).
+    fn maybe_refresh(&mut self) {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(m) = fs::metadata(state_path()) {
+            let mt = (m.mtime(), m.mtime_nsec());
+            if mt != self.state_mtime {
+                *self = Self::load(false);
+            }
+        }
+    }
+
+    fn record_live_deltas(&mut self, deltas: &[(u64, u64, ProcSnapshot)]) {
+        for (dpw, _, s) in deltas {
+            if *dpw > 0 {
+                *self.session_delta_group.entry(s.group.clone()).or_insert(0) += *dpw;
+                self.session_delta_tot = self.session_delta_tot.saturating_add(*dpw);
+            }
+        }
+    }
+
+    fn group_totals(&self, group: &str) -> (u64, u64) {
+        let (b1, b24, _) = self.base_groups.get(group).cloned().unwrap_or((0, 0, Vec::new()));
+        let add = self.session_delta_group.get(group).copied().unwrap_or(0);
+        (b1.saturating_add(add), b24.saturating_add(add))
+    }
+
+    fn all_groups_24h_sorted(&self) -> Vec<(String, u64, u64, Vec<i32>)> {
+        let mut names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for g in self.base_groups.keys() {
+            names.insert(g.as_str());
+        }
+        for g in self.session_delta_group.keys() {
+            names.insert(g.as_str());
+        }
+        let mut rows: Vec<(String, u64, u64, Vec<i32>)> = names
+            .into_iter()
+            .filter_map(|g| {
+                let (h1, h24) = self.group_totals(g);
+                if h24 == 0 && h1 == 0 {
+                    return None;
+                }
+                let pids = self
+                    .base_groups
+                    .get(g)
+                    .map(|v| v.2.clone())
+                    .unwrap_or_default();
+                Some((g.to_string(), h1, h24, pids))
+            })
+            .collect();
+        rows.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
+        rows
+    }
+}
+
+fn cmd_watch(interval: u64, limit: usize, count: u64) -> i32 {
     let sec = interval.max(1);
     WATCH_STOP.store(false, Ordering::SeqCst);
     unsafe {
         libc::signal(libc::SIGINT, handle_watch_sigint as *const () as libc::sighandler_t);
         libc::signal(libc::SIGTERM, handle_watch_sigint as *const () as libc::sighandler_t);
     }
-    println!("DiskWatch 实时监控 (每 {sec}s 刷新，按 Ctrl+C 退出)...\n");
+    println!("DiskWatch 实时监控 (每 {sec}s 刷新，叠加 1h/24h 历史数据，按 Ctrl+C 退出)...\n");
 
+    let mut history = WatchHistoryOverlay::load(true);
     let mut prev: HashMap<(i32, u64), (u64, u64)> = sample_all_processes(true)
         .into_iter()
         .map(|s| ((s.pid, s.start_abstime), (s.phys_write, s.log_write)))
         .collect();
 
     let is_tty = unsafe { libc::isatty(libc::STDOUT_FILENO) } == 1;
+    let mut ticks: u64 = 0;
 
     while !WATCH_STOP.load(Ordering::SeqCst) {
         for _ in 0..sec {
@@ -305,8 +418,10 @@ fn cmd_watch(interval: u64, limit: usize) -> i32 {
             break;
         }
 
+        history.maybe_refresh();
         let cur = sample_all_processes(true);
         let mut new_prev = HashMap::with_capacity(cur.len());
+        let mut live_group_proc_tot: HashMap<String, (i32, u64)> = HashMap::new();
         let mut deltas: Vec<(u64, u64, ProcSnapshot)> = Vec::new();
         let mut tot_pw = 0u64;
         let mut tot_lw = 0u64;
@@ -314,6 +429,12 @@ fn cmd_watch(interval: u64, limit: usize) -> i32 {
         for s in cur {
             let key = (s.pid, s.start_abstime);
             new_prev.insert(key, (s.phys_write, s.log_write));
+            let e = live_group_proc_tot
+                .entry(s.group.clone())
+                .or_insert((s.pid, 0));
+            if s.phys_write >= e.1 {
+                *e = (s.pid, s.phys_write);
+            }
             let (dpw, dlw) = if let Some(&(ppw, plw)) = prev.get(&key) {
                 (s.phys_write.saturating_sub(ppw), s.log_write.saturating_sub(plw))
             } else {
@@ -326,6 +447,7 @@ fn cmd_watch(interval: u64, limit: usize) -> i32 {
             }
         }
         prev = new_prev;
+        history.record_live_deltas(&deltas);
         deltas.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
 
         if is_tty {
@@ -333,35 +455,93 @@ fn cmd_watch(interval: u64, limit: usize) -> i32 {
         }
         let ts = fmt_local_time(now_unix_secs() as i64, "%H:%M:%S");
         println!(
-            "[{ts}] 过去 {sec}s 全机写入: Phys={} ({}/s) | Log={} ({}/s)",
+            "[{ts}] 实时 ({sec}s): Phys={} ({}/s) | Log={} ({}/s)",
             fmt_bytes(tot_pw as f64),
             fmt_bytes(tot_pw as f64 / sec as f64),
             fmt_bytes(tot_lw as f64),
             fmt_bytes(tot_lw as f64 / sec as f64),
         );
+        if history.has_daemon_state {
+            let h1_all = history.base_tot_1h.saturating_add(history.session_delta_tot);
+            let h24_all = history.base_tot_24h.saturating_add(history.session_delta_tot);
+            println!(
+                "历史累计 (后台已监测 {}): 1h={} | 24h={} | SSD硬件24h={}",
+                fmt_duration(history.daemon_uptime),
+                fmt_bytes(h1_all as f64),
+                fmt_bytes(h24_all as f64),
+                fmt_bytes(history.hw_24h as f64),
+            );
+        } else {
+            println!("历史累计: 仅本次监控累计 (运行 `diskwatch start` 可叠加 24h 后台历史)");
+        }
+
         println!(
-            "{:>6} {:>10} {:>10} {:>10} {:>10}  {}",
-            "PID", "ΔPhys", "Phys/s", "ΔLog", "TotalPhys", "Group"
+            "\n{:>6} {:>9} {:>10} {:>9} {:>9} {:>9} {:>9}  {}",
+            "PID", "ΔPhys", "Phys/s", "ΔLog", "Hist1h", "Hist24h", "ProcTot", "Group"
         );
-        println!("{}", "-".repeat(82));
+        println!("{}", "-".repeat(98));
+
+        let mut shown_groups: std::collections::HashSet<String> = std::collections::HashSet::new();
         if deltas.is_empty() {
-            println!("  (本周期无显著磁盘写入)");
+            println!("  (本周期无显著实时写入)");
         } else {
             for (dpw, dlw, s) in deltas.into_iter().take(limit) {
+                let (h1, h24) = history.group_totals(&s.group);
+                shown_groups.insert(s.group.clone());
                 println!(
-                    "{:>6} {:>10} {:>10} {:>10} {:>10}  {}",
+                    "{:>6} {:>9} {:>10} {:>9} {:>9} {:>9} {:>9}  {}",
                     s.pid,
                     fmt_bytes(dpw as f64),
                     format!("{}/s", fmt_bytes(dpw as f64 / sec as f64)),
                     fmt_bytes(dlw as f64),
+                    fmt_bytes(h1 as f64),
+                    fmt_bytes(h24 as f64),
                     fmt_bytes(s.phys_write as f64),
-                    s.group
+                    truncate_str(&s.group, 30)
                 );
             }
         }
+
+        // Also show top 5 historical heavyweights that were idle during this tick
+        let idle_hist: Vec<_> = history
+            .all_groups_24h_sorted()
+            .into_iter()
+            .filter(|(g, _, _, _)| !shown_groups.contains(g))
+            .take(5)
+            .collect();
+        if !idle_hist.is_empty() {
+            println!("--- 24h 历史写盘 Top (本周期静默) ---");
+            for (grp, h1, h24, fallback_pids) in idle_hist {
+                let (pid_str, proc_tot_str) = if let Some(&(pid, pt)) = live_group_proc_tot.get(&grp) {
+                    (pid.to_string(), fmt_bytes(pt as f64))
+                } else if let Some(&pid) = fallback_pids.first() {
+                    (format!("{pid}*"), "-".to_string())
+                } else {
+                    ("exited".to_string(), "-".to_string())
+                };
+                println!(
+                    "{:>6} {:>9} {:>10} {:>9} {:>9} {:>9} {:>9}  {}",
+                    pid_str,
+                    "0B",
+                    "0B/s",
+                    "0B",
+                    fmt_bytes(h1 as f64),
+                    fmt_bytes(h24 as f64),
+                    proc_tot_str,
+                    truncate_str(&grp, 30)
+                );
+            }
+        }
+
         let _ = io::stdout().flush();
+        ticks += 1;
+        if count > 0 && ticks >= count {
+            break;
+        }
     }
-    println!("\n已退出实时监控。");
+    if count == 0 {
+        println!("\n已退出实时监控。");
+    }
     0
 }
 
@@ -752,7 +932,11 @@ fn main() {
             by_group,
             json,
         } => cmd_top(sort, limit, by_group, json),
-        Commands::Watch { interval, limit } => cmd_watch(interval, limit),
+        Commands::Watch {
+            interval,
+            limit,
+            count,
+        } => cmd_watch(interval, limit, count),
         Commands::Report {
             window,
             limit,
